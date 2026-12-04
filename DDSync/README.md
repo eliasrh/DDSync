@@ -1,77 +1,80 @@
 # DDSync (MATLAB)
 
-For timing uncertainty, `auto_probe = "cholesky"` enables squared random draws with a shared timing shift calculated exactly. Hutchinson is the default. [Settings, an example, report labels and large-system limits](../docs/updates/2026-11-19-cholesky-uncertainties.md).
-
-Julia is the primary implementation. MATLAB receives bug fixes. See the [19 November 2026 reporting update](../docs/updates/2026-11-19-uncertainty-reporting.md) and the [uncertainty and probe guide](../docs/uncertainty.md).
-
-**Event IDs in this implementation:** MATLAB does not perform the automatic
-mapping available in DDSyncJulia. Reindex the catalog and differential-time
-pair headers consistently to `1:N` before running; IDs must not exceed
-16,777,216 because the temporary group files store them in single precision.
-The helpers in `extras/` can be adapted for this preparation. Keep the ID
-correspondence, and use the same reindexed catalog with the resulting
-`theta/` and `thetastd/` files in GraphSplit. Reordering catalog rows is safe;
-renumbering only the catalog after DDSync is not. The automatic indexing feature remains Julia-only; the pruning and uncertainty bug fixes apply to both implementations.
-
 DDSync reads a HypoDD/GrowClust-style `dt.cc` file, processes one station-phase group at a time, and writes a cleaned and synchronized differential-time file. For each station and phase, it estimates one relative arrival-time value, `theta`, for every event that can be constrained by the data. A kept observation between events `i` and `j` is then represented by `theta(i) - theta(j)`.
 
-The MATLAB and Julia versions use the same synchronization defaults and numerical formats. Automatic handling of external IDs is specific to Julia. This README describes MATLAB configuration and its required input preparation.
+This is the MATLAB manual for the [DDSync repository](../README.md). [Julia is the primary implementation](../DDSyncJulia/README.md); MATLAB receives bug fixes. Both versions use the same synchronization defaults and numerical output formats. MATLAB requires compact event IDs prepared before a run; Julia can map external IDs automatically.
+
+## Find what you need
+
+| Task | Where to go |
+| --- | --- |
+| Run the bundled example | [Quick start](#quick-start), using [dt.cc](dt.cc) and [catalog.txt](catalog.txt) |
+| Prepare your own data | [Event IDs and input formats](#input-files), then [run your own data](#run-your-own-data) |
+| Understand the results | [Output files](#output-files), including [sync_metrics.txt](#sync_metricstxt) and [per-event quality](#per-event-uncertainty-quality) |
+| Change settings | [Configuration reference](#configuration-reference), [common examples](#common-configuration-examples) and the [MATLAB parameter template](ddsync_params_template.m) |
+| Choose an uncertainty method or probe budget | [Shared uncertainty guide](../docs/uncertainty.md) and [sampling settings](#sampling-fields-cfgstdhutch) |
+| Check an installation or follow changes | [Tests](#tests) and the [documentation and update index](../docs/README.md) |
 
 ---
 
 ## Quick start
 
-From inside the `DDSync/` folder:
+You need MATLAB R2021a or later; no extra toolboxes are required. Native regression tests were run with R2025b. If you have not downloaded the repository, start with the [download or clone instructions](../README.md#quick-start).
+
+Set MATLAB's **Current Folder to the repository root**, the folder containing both `DDSync/` and `DDSyncJulia/`. Paste the following block. It reads the bundled Spanish Springs example and puts generated files in a new `matlab-example-run/` folder. If that folder already exists, choose another name before running. The example data are already synchronized, so this run checks the workflow and output formats; use the [synthetic tests](#tests) to exercise denoising and failure cases.
 
 ```matlab
-% If you already edited ddsync_params.m, keep your file.
-% Otherwise copy the template (this replaces the bundled parameter file):
-copyfile('ddsync_params_template.m', 'ddsync_params.m')
-edit ddsync_params.m
-run_ddsync
-```
+repo_dir = pwd;
+matlab_dir = fullfile(repo_dir, 'DDSync');
+assert(isfile(fullfile(matlab_dir, '+ddsync', 'run.m')), ...
+    'Start in the repository root containing DDSync/ and DDSyncJulia/.');
+addpath(matlab_dir);
 
-Or build a configuration directly:
-
-```matlab
 cfg = ddsync.config_default();
-cfg.io.infile_dt    = 'dt.cc';
-cfg.io.catalog_file = 'catalog.txt';
+cfg.io.infile_dt = fullfile(matlab_dir, 'dt.cc');
+cfg.io.catalog_file = fullfile(matlab_dir, 'catalog.txt');
+
+run_dir = fullfile(repo_dir, 'matlab-example-run');
+assert(~isfolder(run_dir), 'Choose a new output folder; this one already exists.');
+mkdir(run_dir);
+cd(run_dir);
 out = ddsync.run(cfg);
+cd(repo_dir);
+
+fprintf('Results are in: %s\n', run_dir);
+fprintf('Open the report: %s\n', fullfile(run_dir, 'sync_metrics.txt'));
 ```
 
-Relative input and output paths are resolved from MATLAB's working directory. The bundled `dt.cc` and `catalog.txt` can be used immediately from this folder. Use a separate output directory for each run: matching output files are overwritten, and old group files are not automatically removed.
+The public entry point is `ddsync.run(cfg)`. The bundled inputs already use the compact event IDs that MATLAB requires. Open the printed report path in a text editor and inspect these outputs:
 
-The default `auto` mode uses exact calculation directly for at most 2048 unpinned events. Larger components use up to 4096 probes, retain converged entries, and repair up to 128 failing entries exactly. Remaining estimates are individually retained with a quality label or given degree fallback. For fast exploratory weighting you can explicitly choose a degree proxy; it is not a statistical uncertainty:
+| Result | What to check |
+| --- | --- |
+| `sync_metrics.txt` | Read the uncertainty summary and requires-review percentage first, then the observation table and `OVERALL` totals. Component diagnostics are at the end. |
+| `dt_sync.cc` | Cleaned, synchronized differential times and output weights. |
+| `theta/theta_<STA>_<PH>.txt` | Relative arrival times and each event's reference; compare only entries with the same finite reference within a station and phase. |
+| `thetastd/std_theta_<STA>_<PH>.txt` and `std_quality_<STA>_<PH>.txt` | Uncertainties, weights and the method used for each supported event. |
 
-```matlab
-cfg.std.mode = 'pseudo_degree';
-cfg.std.fallback = 'pseudo_degree';
-```
+With these bundled files and default settings, `OVERALL` should show `overall_edges=608577`, `overall_kept=608205` and `overall_pruned_pct=0.061`. The uncertainty summary should report 14,016 exact entries (100%) and 0% requiring review. These counts check that the example completed; they are not a calibration test of physical timing uncertainty.
 
----
+See [output formats](#output-files) before using the results in another program. More printed decimal places do not imply greater timing accuracy.
 
-## Requirements
+## Run your own data
 
-- MATLAB R2021a or later; native regression tests were run with R2025b.
-- No extra toolboxes are required.
-- Use compact positive event IDs `1:N` in the catalog and pair headers; the maximum is 16,777,216.
+First check the [event-ID rules and input formats](#input-files). In a copy of the quick-start script, replace the two input paths with absolute paths to your prepared files. Choose a new output folder, build `cfg = ddsync.config_default()`, apply your overrides, and call `ddsync.run(cfg)` from that folder. Save this script with your run so the settings can be reproduced.
 
----
+Relative input and output paths are resolved from MATLAB's working directory. Matching output files are overwritten, and old group files are not automatically removed, so use a separate output directory for each run.
 
-## Directory layout
-
-- `+ddsync/` - maintained MATLAB package code.
-- `run_ddsync.m` - wrapper that loads `ddsync_params.m` if it exists, otherwise uses defaults.
-- `ddsync_params_template.m` - user-editable configuration template.
-- `run_ddsync_example.m` - small example showing common overrides.
-- `dt.cc`, `catalog.txt` - bundled Spanish Springs example data.
-- `theta/`, `thetastd/` - output directories created at runtime.
-- `extras/` - dataset-specific preprocessing examples and a legacy entry point. `synchro_polished.m` now calls the maintained package; migrate old uppercase knobs to `cfg` fields as shown in that file. Read `extras/README.md` before using the preprocessing scripts.
+The [configuration reference](#configuration-reference) lists every default; [ddsync_params_template.m](ddsync_params_template.m) and [run_ddsync_example.m](run_ddsync_example.m) show common overrides. The alternative [run_ddsync.m](run_ddsync.m) wrapper loads `ddsync_params.m` beside the wrapper, or defaults if that file is absent. If you use that workflow, edit the existing parameter file carefully; copying the template over it replaces its settings. A parameter file in the output folder is not the wrapper's configuration file.
 
 ---
 
 ## Input files
+
+### Event IDs
+
+MATLAB does not perform the automatic mapping available in DDSyncJulia. Reindex the catalog and differential-time pair headers consistently to compact positive IDs `1:N` before running. IDs must not exceed 16,777,216 because the temporary group files store them in single precision. DDSync writes rows `1:maxEventID` in each `theta` and `std_theta` file.
+
+The [preprocessing examples in extras/](extras/README.md), including [reindext_dtcc.m](extras/reindext_dtcc.m) and [reorder.m](extras/reorder.m), can be adapted for this preparation; they are dataset-specific scripts. Keep the correspondence between original and compact IDs, and use the same reindexed catalog with the resulting `theta/` and `thetastd/` files in GraphSplit. Reordering catalog rows is safe; renumbering only the catalog after DDSync is not. Automatic indexing remains Julia-only; pruning and uncertainty bug fixes apply to both implementations.
 
 ### `dt.cc`
 
@@ -96,11 +99,9 @@ A header line starts with `#` and gives the event pair `i j`. The third header v
 
 DDSync groups measurements by `(STA, PH)`. For example, all `DYN P` rows are solved as one graph and all `DYN S` rows are solved as another graph.
 
-Event IDs must be suitable for array-style output: DDSync writes rows `1:maxEventID` in each `theta` and `std_theta` file. If your catalog uses arbitrary IDs, reindex before running. The `extras/reindext_dtcc.m` and `extras/reorder.m` scripts are examples of this kind of preprocessing.
-
 ### `catalog.txt`
 
-DDSync uses `catalog.txt` only to find the largest event ID. The event ID must be the last whitespace-separated column on each non-empty line. If your catalog uses a different layout, edit the `readMaxEventID` helper in `+ddsync/run.m` accordingly.
+DDSync uses `catalog.txt` only to find the largest event ID. The event ID must be the last whitespace-separated column on each non-empty line. If your catalog uses a different layout, prepare a copy in this layout or adapt the `readMaxEventID` helper in [+ddsync/run.m](+ddsync/run.m).
 
 ---
 
@@ -148,6 +149,10 @@ EventID  std_theta  refEventID  degree  thetaWeight  nodeWeight
 
 `std_theta` is a converged or explicitly labeled unconverged Hutchinson or Cholesky estimate, an exact inverse-diagonal calculation, an explicitly requested graph bound, a fast pseudo standard deviation, or explicitly disabled (`NaN`) uncertainty, depending on `cfg.std.mode` and fallback behavior. `degree` is the number of kept incident edges in the final graph. `thetaWeight` is a practical inverse-uncertainty weight derived from `std_theta`. `nodeWeight` is an optional diagnostic node-weight summary used by `pseudo_weight` mode.
 
+### Per-event uncertainty quality
+
+Each std file has a `std_quality_<STA>_<PH>.txt` companion listing supported event ID, reference ID, method and pre-repair relative Monte Carlo standard error. Join it to the numeric std file by event ID; rows need not be globally sorted. Exact, converged, retained unconverged and fallback labels show how each exported uncertainty was obtained. The numeric theta/std columns remain unchanged. See the [quality and component field guide](../docs/uncertainty.md#reading-per-event-quality-and-component-diagnostics) for the labels and the [per-event uncertainty update](../docs/updates/2026-11-12-per-event-uncertainty.md) for the implementation history.
+
 ### `sync_metrics.txt`
 
 A readable report with aligned, whitespace-separated station-phase columns. The report gives uncertainty counts and percentages, observation statistics, and group-level uncertainty summaries. Component details are collected separately at the end; they no longer interrupt the observation rows. The terminal also prints the final uncertainty summary, including successful Hutchinson estimates.
@@ -171,60 +176,9 @@ Component records begin with `# std_component` and continue on subsequent commen
 
 ---
 
-## Precision for small times
-
-The old fixed `%.6f` formatting could round away information when working at microsecond or sub-microsecond scale. DDSync now exposes separate precision controls:
-
-```matlab
-cfg.output.theta_decimals    = 9;  % theta files, seconds
-cfg.output.thetastd_decimals = 9;  % std_theta files, seconds
-```
-
-These are digits after the decimal point. With seconds as the unit, 6 decimals is 1 microsecond, 9 decimals is 1 nanosecond, and 12 decimals is 1 picosecond. Increase these values for field-lab, acoustic, or other small-time experiments where very small differential times matter.
-
-These settings affect only the `theta` and `std_theta` value columns. The synchronized `dt` column in `dt_sync.cc` is controlled by `cfg.output.dt_decimals`, and the weight column in `dt_sync.cc` is controlled by `cfg.output.dt_weight_decimals`.
-
-Set both values to `6` if you need the older text-file formatting. More printed digits do not increase numerical accuracy: temporary observations and pass-2 theta/std storage currently use Float32/single precision. A value printed to nanoseconds is not evidence of nanosecond accuracy.
-
----
-
-## Residual scale floors: `min_scale` versus `min_sigma`
-
-For each retained pair, the fitted theta values predict a differential travel time `theta_i - theta_j`. The difference between this prediction and the measured differential travel time is the **residual**. DDSync measures the scatter of these residuals separately for each connected group at one station and phase. It uses that scatter as an estimate of noise in the pairwise measurements.
-
-The two settings below impose a minimum on the scatter used for different purposes.
-
-### `cfg.robust.min_scale`
-
-This protects pruning and IRLS. During outlier detection and Huber reweighting, DDSync divides residuals by a robust scale estimate. If the residuals are exactly zero or nearly zero, the scale can become zero and the division becomes unstable. `cfg.robust.min_scale` prevents that. It can affect which edges are pruned and how robust weights are computed.
-
-### `cfg.std.min_sigma` and `cfg.std.apply_min_sigma`
-
-`min_sigma = 5e-4` means: **when calculating theta uncertainties, assume at least 0.5 ms scatter in the mismatches between measured and fitted differential travel times.** DDSync combines that assumed scatter with the number, weights and arrangement of observations (or just the degree for `pseudo_degree`) to calculate `std_theta`. It applies the same minimum for exact, Hutchinson, graph-bound and degree-proxy calculations.
-
-**This is not a minimum theta uncertainty.** Combining observations can give exported `std_theta` values smaller than `min_sigma`.
-
-```matlab
-cfg.std.min_sigma = 5e-4;
-cfg.std.apply_min_sigma = true;
-```
-
-When `cfg.std.apply_min_sigma = true`, DDSync uses at least `cfg.std.min_sigma` for this mismatch scatter before computing exported `std_theta`. When `cfg.std.apply_min_sigma = false` or `cfg.std.min_sigma = []` or `0`, this minimum assumed mismatch scatter is disabled.
-
-Example: suppose the measured scatter of the final travel-time mismatches is `1e-5` seconds and `cfg.std.min_sigma = 5e-4`.
-
-- With `cfg.std.apply_min_sigma = true`, the mismatch scatter used in the formula is `5e-4` seconds. With `pseudo_degree` and degree 100, the resulting `std_theta` is `5e-5` seconds, below `min_sigma`.
-- With `cfg.std.apply_min_sigma = false`, the mismatch scatter used in the formula is `1e-5` seconds. With degree 100, the resulting degree-proxy `std_theta` is `1e-6` seconds.
-
-`min_sigma` does not floor every row in `std_theta_*.txt`. It sets a minimum assumed scatter in the travel-time mismatches before converting that scatter into theta uncertainties. The final row values can be smaller or larger, and the pinned reference event remains `0`.
-
-`pseudo_weight` mode does not use `sigma_hat`, so `min_sigma` does not affect `pseudo_weight` standard deviations.
-
----
-
 ## Configuration reference
 
-All defaults come from `ddsync.config_default()`. You usually override them in `ddsync_params.m`.
+All defaults come from [ddsync.config_default()](+ddsync/config_default.m). Override fields in your saved run script, as in the [quick start](#quick-start), or in `ddsync_params.m` if you use the wrapper.
 
 ### I/O fields
 
@@ -306,6 +260,8 @@ For `thetaStd`, DDSync uses `sqrt(std_theta_i^2 + std_theta_j^2)` and ignores co
 
 ### Standard-deviation export fields
 
+The default `auto` mode calculates exact uncertainties for components with at most 2048 unpinned events. Larger components use Hutchinson with up to 4096 probes, retain converged entries, and repair up to 128 failing entries exactly. Remaining estimates are individually retained with a quality label or given degree fallback. [Choose the uncertainty sampler](#choose-the-uncertainty-sampler) shows how to use Cholesky draws for those larger components.
+
 | Field | Default | Plain-language meaning |
 | --- | ---: | --- |
 | `cfg.std.export` | `true` | Write `std_theta_*.txt` and per-event `std_quality_*.txt` in the std directory. |
@@ -335,7 +291,9 @@ Mode meanings:
 | `'pseudo_weight'` | Fast proxy based on incident edge weights, scaled by `theta_weight_scale_fixed`. Ignores `min_sigma`. |
 | `'none'` | Do not compute finite standard deviations. If `std.export` is true, files are still written with `NaN` for non-reference events and `0` for each reference. |
 
-### Hutchinson fields
+### Sampling fields (`cfg.std.hutch`)
+
+These fields configure both Hutchinson and Cholesky sampling; the `hutch` configuration name is retained for compatibility. For Cholesky's sampling checkpoints and large-system limits, see the [shared uncertainty guide](../docs/uncertainty.md).
 
 | Field | Default | Plain-language meaning |
 | --- | ---: | --- |
@@ -348,13 +306,24 @@ Mode meanings:
 | `cfg.std.hutch.max_nred` | `40000` | Skip sampling if the reduced system is larger than this many unknowns; use fallback instead. |
 | `cfg.std.hutch.min_diagrel` | `1e-12` | Deprecated and ignored. Invalid variance estimates trigger fallback; they are never clipped to a positive floor. |
 
-Each std file has a `std_quality_STA_PH.txt` companion listing supported event ID, reference ID, method and pre-repair relative MC standard error. Join by event ID; rows need not be globally sorted. Global and group metrics give counts and percentages for converged, exact, retained unconverged and fallback entries; detailed component records follow at the end. Existing numeric theta/std columns are unchanged. See the [November update](../docs/updates/2026-11-12-per-event-uncertainty.md).
-
 Hutchinson sampling error usually decreases like `1/sqrt(probes)`, with strong graph dependence. See the [shared uncertainty guide](../docs/uncertainty.md) for choosing a budget, checking convergence, and interpreting fallback.
 
 ---
 
 ## Common configuration examples
+
+Apply these overrides after `cfg = ddsync.config_default()` and before calling `ddsync.run(cfg)`.
+
+### Choose the uncertainty sampler
+
+To keep exact uncertainties for small components and use Cholesky sampling for larger ones:
+
+```matlab
+cfg.std.mode = 'auto';
+cfg.std.auto_probe = 'cholesky';
+```
+
+Cholesky sampling uses squared random draws and calculates the shared timing shift exactly. Hutchinson remains the default sampler. If you explicitly selected `cfg.std.mode = 'hutch'`, change that mode to `'cholesky'` to switch samplers; `auto_probe` affects only automatic mode. See the [uncertainty guide](../docs/uncertainty.md) for choosing a method and the [Cholesky update](../docs/updates/2026-11-19-cholesky-uncertainties.md) for its example, report labels and large-system limits.
 
 ### Preserve microsecond or sub-microsecond values
 
@@ -374,12 +343,14 @@ cfg.std.min_sigma = [];
 
 This does not change `cfg.robust.min_scale`, so pruning and IRLS remain protected from zero residual scales.
 
-### Use fast practical standard deviations
+### Use a fast degree-based weighting proxy
 
 ```matlab
 cfg.std.mode = 'pseudo_degree';
 cfg.std.fallback = 'pseudo_degree';
 ```
+
+This explicitly requests a degree proxy for exploratory weighting. It is not a calibrated statistical uncertainty; the report counts these values as fallback/proxy entries requiring review.
 
 ### Keep pruned lines for diagnostics
 
@@ -391,11 +362,83 @@ Pruned station lines are then written with weight `0` instead of being omitted.
 
 ---
 
+## Precision for small times
+
+The old fixed `%.6f` formatting could round away information when working at microsecond or sub-microsecond scale. DDSync now exposes separate precision controls:
+
+```matlab
+cfg.output.theta_decimals    = 9;  % theta files, seconds
+cfg.output.thetastd_decimals = 9;  % std_theta files, seconds
+```
+
+These are digits after the decimal point. With seconds as the unit, 6 decimals is 1 microsecond, 9 decimals is 1 nanosecond, and 12 decimals is 1 picosecond. Increase these values for field-lab, acoustic, or other small-time experiments where very small differential times matter.
+
+These settings affect only the `theta` and `std_theta` value columns. The synchronized `dt` column in `dt_sync.cc` is controlled by `cfg.output.dt_decimals`, and the weight column in `dt_sync.cc` is controlled by `cfg.output.dt_weight_decimals`.
+
+Set both values to `6` if you need the older text-file formatting. More printed digits do not increase numerical accuracy: temporary observations and pass-2 theta/std storage currently use Float32/single precision. A value printed to nanoseconds is not evidence of nanosecond accuracy.
+
+---
+
+## Residual scale floors: `min_scale` versus `min_sigma`
+
+For each retained pair, the fitted theta values predict a differential travel time `theta_i - theta_j`. The difference between this prediction and the measured differential travel time is the **residual**. DDSync measures the scatter of these residuals separately for each connected group at one station and phase. It uses that scatter as an estimate of noise in the pairwise measurements.
+
+The two settings below impose a minimum on the scatter used for different purposes.
+
+### `cfg.robust.min_scale`
+
+This protects pruning and IRLS. During outlier detection and Huber reweighting, DDSync divides residuals by a robust scale estimate. If the residuals are exactly zero or nearly zero, the scale can become zero and the division becomes unstable. `cfg.robust.min_scale` prevents that. It can affect which edges are pruned and how robust weights are computed.
+
+### `cfg.std.min_sigma` and `cfg.std.apply_min_sigma`
+
+`min_sigma = 5e-4` means: **when calculating theta uncertainties, assume at least 0.5 ms scatter in the mismatches between measured and fitted differential travel times.** DDSync combines that assumed scatter with the number, weights and arrangement of observations (or just the degree for `pseudo_degree`) to calculate `std_theta`. It applies the same minimum for exact, Hutchinson, Cholesky, graph-bound and degree-proxy calculations.
+
+**This is not a minimum theta uncertainty.** Combining observations can give exported `std_theta` values smaller than `min_sigma`.
+
+```matlab
+cfg.std.min_sigma = 5e-4;
+cfg.std.apply_min_sigma = true;
+```
+
+When `cfg.std.apply_min_sigma = true`, DDSync uses at least `cfg.std.min_sigma` for this mismatch scatter before computing exported `std_theta`. When `cfg.std.apply_min_sigma = false` or `cfg.std.min_sigma = []` or `0`, this minimum assumed mismatch scatter is disabled.
+
+Example: suppose the measured scatter of the final travel-time mismatches is `1e-5` seconds and `cfg.std.min_sigma = 5e-4`.
+
+- With `cfg.std.apply_min_sigma = true`, the mismatch scatter used in the formula is `5e-4` seconds. With `pseudo_degree` and degree 100, the resulting `std_theta` is `5e-5` seconds, below `min_sigma`.
+- With `cfg.std.apply_min_sigma = false`, the mismatch scatter used in the formula is `1e-5` seconds. With degree 100, the resulting degree-proxy `std_theta` is `1e-6` seconds.
+
+`min_sigma` does not floor every row in `std_theta_*.txt`. It sets a minimum assumed scatter in the travel-time mismatches before converting that scatter into theta uncertainties. The final row values can be smaller or larger, and the pinned reference event remains `0`.
+
+`pseudo_weight` mode does not use `sigma_hat`, so `min_sigma` does not affect `pseudo_weight` standard deviations.
+
+---
+
+## Directory layout
+
+- [+ddsync/](+ddsync/) — maintained MATLAB package code, including the public `ddsync.run` function.
+- [run_ddsync.m](run_ddsync.m) — alternative wrapper that loads the parameter file beside it.
+- [ddsync_params_template.m](ddsync_params_template.m) — commented configuration template.
+- [run_ddsync_example.m](run_ddsync_example.m) — script showing common overrides.
+- [dt.cc](dt.cc) and [catalog.txt](catalog.txt) — bundled Spanish Springs example data.
+- `theta/` and `thetastd/` — output directories created in the run folder; `ddsync_tmp/` holds intermediate files.
+- [extras/](extras/README.md) — dataset-specific preprocessing examples and a legacy entry point. `synchro_polished.m` calls the maintained package; migrate old uppercase settings to `cfg` fields as shown in that file. Read its README before using those scripts.
+
+---
+
 ## Notes on MATLAB/Julia parity
 
-The MATLAB and Julia implementations are intended to produce the same output formats. Small floating-point differences can occur because MATLAB and Julia use different sparse linear algebra libraries and random-number streams, especially for Hutchinson standard deviations. For deterministic comparisons, use the same precision settings and `cfg.std.mode = 'exact'` on components within the exact size limit.
+The MATLAB and Julia implementations are intended to produce the same output formats. Small floating-point differences can occur because MATLAB and Julia use different sparse linear algebra libraries and random-number streams, especially for sampled standard deviations. For deterministic comparisons, use the same precision settings and `cfg.std.mode = 'exact'` on components within the exact size limit. MATLAB's required [event-ID preparation](#event-ids) is separate from these numerical differences.
 
 
 ## Tests
 
-From this folder, run `addpath('test'); run_tests` in MATLAB. The suite uses synthetic inputs shared with Julia and checks references after pruning, isolated/tree fragments, exact covariance, stochastic convergence, fallback and exported weights. No downloaded data are required. With `test/` on the path, run `large_uncertainty_study('large.csv')` for the new large-component comparison or `probe_study('probe_study.csv')` for the earlier small-graph study.
+With MATLAB's Current Folder set to this `DDSync/` folder, run:
+
+```matlab
+addpath('test');
+run_tests
+```
+
+The [test suite](test/run_tests.m) uses synthetic inputs shared with Julia and checks references after pruning, isolated/tree fragments, exact covariance, stochastic convergence, fallback and exported weights. No downloaded data are required. With `test/` on the path, run [large_uncertainty_study('large.csv')](test/large_uncertainty_study.m) for the large-component comparison or [probe_study('probe_study.csv')](test/probe_study.m) for the earlier small-graph study. These studies write their CSV outputs to the working directory.
+
+For manuals, experiment reports and update history, use the [documentation index](../docs/README.md).

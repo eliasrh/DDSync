@@ -1,66 +1,71 @@
-# DDSync (Julia)
+# DDSync for Julia
 
-For timing uncertainty, `auto_probe = "cholesky"` enables squared random draws with a shared timing shift calculated exactly. Hutchinson is the default. [Settings, an example, report labels and large-system limits](../docs/updates/2026-11-19-cholesky-uncertainties.md).
+This directory contains the primary DDSync implementation. Use the Julia command-line runner to turn an event catalog and pairwise differential travel times (`dt.cc`) into synchronized times, relative arrival times (`theta`) and their estimated uncertainties.
 
-Julia is the primary implementation. MATLAB receives bug fixes. See the [19 November 2026 reporting update](../docs/updates/2026-11-19-uncertainty-reporting.md) and the [uncertainty and probe guide](../docs/uncertainty.md).
+DDSync fits each station and phase separately. Within a connected group of events, `theta(i) - theta(j)` gives the synchronized time difference for a retained pair. Julia accepts external integer event IDs and maps them automatically when needed. [Repository overview](../README.md) · [MATLAB manual](../DDSync/README.md)
 
-DDSync reads a HypoDD/GrowClust-style `dt.cc` file, processes one station-phase group at a time, and writes a cleaned and synchronized differential-time file. For each station and phase, it estimates one relative arrival-time value, `theta`, for every event that can be constrained by the data. A kept observation between events `i` and `j` is then represented by `theta(i) - theta(j)`.
+## Find what you need
 
-The MATLAB and Julia versions use the same synchronization defaults and
-numeric output formats. Julia additionally maps external event IDs when
-needed. This automatic step is not available in MATLAB. This README uses
-Julia dictionary and TOML names.
-
----
+| Task | Start here |
+| --- | --- |
+| Run the supplied data | [Quick start](#quick-start), [bundled differential times](../DDSync/dt.cc), [bundled catalog](../DDSync/catalog.txt) |
+| Prepare your own inputs | [Input formats](#input-files), [event IDs and GraphSplit](#event-ids-and-graphsplit) |
+| Understand a run | [Output files](#output-files), [uncertainty report](#sync_metricstxt), [shared uncertainty guide](../docs/uncertainty.md) |
+| Choose settings | [TOML template](ddsync_config_template.toml), [configuration reference](#configuration-reference), [configuration examples](#common-configuration-examples) |
+| Assess timing uncertainty | [Methods and quality](#uncertainty-methods-and-quality), [residual scale floors](#residual-scale-floors-min_scale-versus-min_sigma), [small-time precision](#precision-for-small-times) |
+| Check or maintain the code | [Tests](#tests), [source and directory layout](#directory-layout), [MATLAB/Julia parity](#notes-on-matlabjulia-parity) |
+| Read validation studies and update history | [Documentation index](../docs/README.md) |
 
 ## Quick start
 
-From inside the `DDSyncJulia/` folder:
+Install **Julia 1.10 or later** and get a copy of the repository. DDSync uses only Julia standard libraries. [Download or clone DDSync](../README.md#quick-start)
+
+Open a terminal in the **repository root**, the folder containing both `DDSyncJulia/` and `DDSync/`. Create a fresh output folder and run the bundled example:
 
 ```bash
-cp ddsync_config_template.toml ddsync_config.toml
-julia run_ddsync.jl ddsync_config.toml ../DDSync/dt.cc ../DDSync/catalog.txt
+mkdir julia-example-run
+cd julia-example-run
+cp ../DDSyncJulia/ddsync_config_template.toml ddsync_config.toml
+julia ../DDSyncJulia/run_ddsync.jl ddsync_config.toml ../DDSync/dt.cc ../DDSync/catalog.txt
 ```
 
-You can also pass the config file and input paths explicitly:
+When the command finishes, `julia-example-run/` contains:
+
+| Output | What to inspect |
+| --- | --- |
+| `dt_sync.cc` | Synchronized differential times and their output weights. |
+| `theta/` | Relative arrival times and component reference IDs for each station and phase. |
+| `thetastd/` | Standard deviations and per-event method labels in `std_quality_*.txt`. |
+| `sync_metrics.txt` | Retained observation counts, uncertainty percentages and review advice. Start here when checking a run. |
+| `ddsync_tmp/` | Temporary working files used during processing. |
+
+For the bundled run, the **OVERALL** section of `sync_metrics.txt` should show 608,205 retained observations out of 608,577. The supplied [example data](../README.md#references-and-example-data) are already synchronized, so large changes are not expected. The command uses the copied configuration; edit that file for later runs. See [output formats](#output-files) before using the results in another program.
+
+### Run your own data
+
+Create a fresh sibling output folder for your own dataset. From the **repository root** (`cd ..` if you are still in `julia-example-run/`), reuse the configuration from the example:
 
 ```bash
-julia run_ddsync.jl ddsync_config.toml dt.cc catalog.txt
+mkdir my-data-run
+cd my-data-run
+cp ../julia-example-run/ddsync_config.toml ddsync_config.toml
+julia ../DDSyncJulia/run_ddsync.jl ddsync_config.toml /absolute/path/to/dt.cc /absolute/path/to/catalog.txt
 ```
 
-The first command uses the bundled example. Replace those two input paths for your own data. Relative paths in TOML are resolved from your working directory, not the config file directory. Use separate output directories for each run; existing output files with matching names are overwritten and old group files are not automatically removed.
+Replace the two `/absolute/path/to/...` arguments with your input paths before running the last command. Relative input paths also work; if both files are in `my-data-run/`, the arguments are simply `dt.cc catalog.txt`. You can copy the original [template](ddsync_config_template.toml) instead of reusing the example configuration.
 
-The default `auto` mode uses exact calculation directly for at most 2048 unpinned events. Larger components use up to 4096 probes, retain converged entries, and repair up to 128 failing entries exactly. Remaining estimates are individually retained with a quality label or given degree fallback. For fast exploratory weighting on a large file, you can explicitly choose a degree proxy; it is not a statistical uncertainty:
+The first `.toml` argument selects a configuration. If omitted, the runner automatically loads `ddsync_config.toml` from the current folder when present, otherwise it uses defaults. The following positional input paths override the `[io]` paths in the configuration. Omitted settings retain their defaults.
 
-```toml
-[std]
-mode = "pseudo_degree"
-fallback = "pseudo_degree"
-```
+**All relative paths are resolved from the working directory, not the TOML file's directory.** Use a separate output folder for each run; matching output files are overwritten, and old group files are not automatically removed. The same runner can be called from any folder using its relative or absolute path.
 
----
+Read [input requirements](#input-files) before substituting another dataset. If DDSync reports event-ID remapping, use the generated sequential catalog with theta/std files in GraphSplit; see [event IDs and GraphSplit](#event-ids-and-graphsplit).
 
 ## Requirements
 
 - Julia 1.10 or later (tested in CI on 1.10 and the current stable release).
 - Only Julia standard libraries are used.
-- Unique decimal integer event IDs in the final catalog column. Large,
-  non-sequential, zero and negative external IDs are supported through
-  automatic mapping to positive internal IDs.
-- At most 16,777,216 catalog events, the exact-integer limit of the existing
-  single-precision temporary record format after mapping.
-
----
-
-## Directory layout
-
-- `src/DDSync.jl` - maintained Julia implementation.
-- `run_ddsync.jl` - command-line runner with optional TOML configuration.
-- `ddsync_config_template.toml` - user-editable configuration template.
-- `theta/`, `thetastd/` - output directories created at runtime.
-- `ddsync_tmp/` - default scratch directory for per-group spool files and edge-decision files.
-
----
+- Unique decimal integer event IDs in the final catalog column. Large, non-sequential, zero and negative external IDs are supported through automatic mapping to positive internal IDs.
+- At most 16,777,216 catalog events, the exact-integer limit of the single-precision temporary record format after mapping.
 
 ## Input files
 
@@ -227,7 +232,7 @@ Component records begin with `# std_component` and continue on subsequent commen
 
 ## Precision for small times
 
-The old fixed `%.6f` formatting could round away information when working at microsecond or sub-microsecond scale. DDSync now exposes separate precision controls:
+Choose the text precision for the timing scale in your dataset. Theta and std values have separate formatting controls:
 
 ```toml
 [output]
@@ -243,6 +248,14 @@ Set both values to `6` if you need the older text-file formatting. More printed 
 
 ---
 
+## Uncertainty methods and quality
+
+The default `auto` mode uses exact calculation directly for at most 2048 unpinned events. Larger components use up to 4096 probes, retain converged entries, and repair up to 128 failing entries exactly. Remaining estimates are individually retained with a quality label or given degree fallback. Read the review percentages in `sync_metrics.txt`; finite output alone does not establish reliable or calibrated uncertainty.
+
+Hutchinson is the default sampler. For timing uncertainty, `auto_probe = "cholesky"` enables squared random draws with a shared timing shift calculated exactly. If many Hutch estimates miss the sampling target, try this option before increasing the probe budget. See the [Cholesky settings, example, report labels and large-system limits](../docs/updates/2026-11-19-cholesky-uncertainties.md), the [shared uncertainty guide](../docs/uncertainty.md), and the [`[std]` field reference](#std-fields).
+
+For fast exploratory weighting, `mode = "pseudo_degree"` is available. It uses a degree proxy, not a calibrated or conservative statistical uncertainty; see the [practical-weight example](#use-fast-practical-standard-deviations).
+
 ## Residual scale floors: `min_scale` versus `min_sigma`
 
 For each retained pair, the fitted theta values predict a differential travel time `theta_i - theta_j`. The difference between this prediction and the measured differential travel time is the **residual**. DDSync measures the scatter of these residuals separately for each connected group at one station and phase. It uses that scatter as an estimate of noise in the pairwise measurements.
@@ -255,7 +268,7 @@ This protects pruning and IRLS. During outlier detection and Huber reweighting, 
 
 ### `std.min_sigma` and `std.apply_min_sigma`
 
-`min_sigma = 5e-4` means: **when calculating theta uncertainties, assume at least 0.5 ms scatter in the mismatches between measured and fitted differential travel times.** DDSync combines that assumed scatter with the number, weights and arrangement of observations (or just the degree for `pseudo_degree`) to calculate `std_theta`. It applies the same minimum for exact, Hutchinson, graph-bound and degree-proxy calculations.
+`min_sigma = 5e-4` means: **when calculating theta uncertainties, assume at least 0.5 ms scatter in the mismatches between measured and fitted differential travel times.** DDSync combines that assumed scatter with the number, weights and arrangement of observations (or just the degree for `pseudo_degree`) to calculate `std_theta`. It applies the same minimum for exact, Hutchinson, Cholesky, graph-bound and degree-proxy calculations.
 
 **This is not a minimum theta uncertainty.** Combining observations can give exported `std_theta` values smaller than `min_sigma`.
 
@@ -393,7 +406,7 @@ Mode meanings:
 | Mode | Meaning |
 | --- | --- |
 | `"auto"` | Exact directly for small components, otherwise the configured sampler and per-event repair. |
-| `cholesky` | Sample all eligible groups with squared draws. Normally check at 256 draws and double only if needed. |
+| `"cholesky"` | Sample all eligible groups with squared draws. Normally check at 256 draws and double only if needed. |
 | `"hutch"` | Sample even small components. Preserve converged entries, repair selected failures, and retain or replace only remaining failing entries. |
 | `"exact"` | Unit-vector solves up to the full exact cap; no sampling noise. Beyond that limit use configured fallback (degree by default). |
 | `"graph_bound"` | Explicit, potentially very loose upper bound from tree path resistances. Never selected automatically by the defaults. |
@@ -401,7 +414,7 @@ Mode meanings:
 | `"pseudo_weight"` | Fast proxy based on incident edge weights, scaled by `thetastd_scale_fixed`. Ignores `min_sigma`. |
 | `"none"` | Do not compute finite standard deviations. If `std.export` is true, files are still written with `NaN` for non-reference events and `0` for each reference. |
 
-Each std file has a `std_quality_STA_PH.txt` companion listing supported event ID, reference ID, method and pre-repair relative MC standard error. Join by event ID; rows need not be globally sorted. Global and group metrics give counts and percentages for converged, exact, retained unconverged and fallback entries; detailed component records follow at the end. Existing numeric theta/std columns are unchanged. See the [November update](../docs/updates/2026-11-12-per-event-uncertainty.md).
+Each std file has a `std_quality_STA_PH.txt` companion listing supported event ID, reference ID, method and pre-repair relative MC standard error. Join by event ID; rows need not be globally sorted. Global and group metrics give counts and percentages for converged, exact, retained unconverged and fallback entries; detailed component records follow at the end. Existing numeric theta/std columns are unchanged. See the [shared uncertainty guide](../docs/uncertainty.md) for interpretation and the [documentation index](../docs/README.md) for validation studies and update history.
 
 Hutchinson sampling error usually decreases like `1/sqrt(probes)`, with strong graph dependence. See the [shared uncertainty guide](../docs/uncertainty.md) for choosing a budget, checking convergence, and interpreting fallback.
 
@@ -418,6 +431,16 @@ Hutchinson sampling error usually decreases like `1/sqrt(probes)`, with strong g
 ---
 
 ## Common configuration examples
+
+### Use Cholesky sampling for larger components
+
+```toml
+[std]
+mode = "auto"
+auto_probe = "cholesky"
+```
+
+Small components still use exact calculation. To sample eligible small components as well, set `mode = "cholesky"`. Changing `auto_probe` has no effect when `mode` explicitly selects `hutch`, `cholesky` or another method. See the [method discussion](#uncertainty-methods-and-quality) for when this option is useful.
 
 ### Preserve microsecond or sub-microsecond values
 
@@ -461,6 +484,15 @@ Pruned station lines are then written with weight `0` instead of being omitted.
 ## Notes on MATLAB/Julia parity
 
 The numerical formats remain compatible, but automatic ID mapping is specific to Julia. Compare runs using the same compact event IDs in both implementations. Small floating-point differences can occur because MATLAB and Julia use different sparse linear algebra libraries and random-number streams, especially for Hutchinson standard deviations. For deterministic comparisons, use the same precision settings and `std.mode = "exact"` on components within the exact size limit.
+
+## Directory layout
+
+- [src/DDSync.jl](src/DDSync.jl) — maintained Julia implementation and configuration defaults.
+- [run_ddsync.jl](run_ddsync.jl) — command-line runner with optional TOML configuration.
+- [ddsync_config_template.toml](ddsync_config_template.toml) — editable configuration template.
+- [test/](test/) — regression tests and separate synthetic studies.
+- `theta/` and `thetastd/` — output directories created at runtime in the working directory unless configured otherwise.
+- `ddsync_tmp/` — default scratch directory for per-group spool files and edge-decision files.
 
 ## Tests
 
