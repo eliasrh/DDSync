@@ -20,10 +20,12 @@ using LinearAlgebra
 using Statistics
 using Random
 using Printf
+using SHA, Serialization, Distributed, TOML, Sockets
 
 include("EventIDs.jl")
 include("Uncertainty.jl")
 include("Metrics.jl")
+include("Queue.jl")
 
 # ---------------------------- Public API ----------------------------
 
@@ -116,6 +118,12 @@ function config_default()
         :store_dense_group_arrays => false,
         :decision_chunk_records   => 200_000,
         :median_scale_cap         => 2_000_000,  # max kept obs sampled when computing median thetaStd scale
+        :workers                 => 1,
+        :queue_dir               => "",         # nonempty opts into durable group scheduling
+        :queue_checkpoint_dir    => "",         # optional persistent mirror, separate from queue_dir
+        :random_seed             => 20261112,   # queue only; stable per station+phase, not per worker
+        :spool_manifest          => "",         # optional hash-checked existing Float32 group spools
+        :compact_theta           => false,      # omit unavailable rows; retain IDs and ordering
     )
 
     return cfg
@@ -137,6 +145,7 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     std_cfg    = cfg[:std]
     rt_cfg     = cfg[:runtime]
     validateStdConfig(std_cfg)
+    validateQueueConfig(cfg)
     isfinite(num_cfg[:RIDGE_EPS]) && num_cfg[:RIDGE_EPS] >= 0 || error("numeric.RIDGE_EPS must be finite and nonnegative")
 
     infile_dt    = String(io_cfg[:infile_dt])
@@ -175,11 +184,11 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     checkIndexOutputPaths(destinations, [infile_dt, catalog_file])
 
     @printf("Pass 1: streaming %s and spooling groups...\n", infile_dt)
-    groupKeys, groupFiles, groupCounts = spoolGroups(infile_dt, tmpdir;
-        event_index = event_index,
-        prog_every = Int(rt_cfg[:prog_every_lines]),
-        print_new_groups = Bool(rt_cfg[:print_new_groups])
-    )
+    manifest = String(rt_cfg[:spool_manifest])
+    groupKeys, groupFiles, groupCounts = isempty(manifest) ?
+        spoolGroups(infile_dt, tmpdir; event_index=event_index,
+            prog_every=Int(rt_cfg[:prog_every_lines]), print_new_groups=Bool(rt_cfg[:print_new_groups])) :
+        loadCheckedSpools(manifest, infile_dt, catalog_file)
     nGroups = length(groupKeys)
     event_index.remapped && writeIndexFiles(catalog_file, event_index, index_paths)
     @printf("Found %d station+phase groups.\n", nGroups)
@@ -236,6 +245,9 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     decision_chunk = Int(rt_cfg[:decision_chunk_records])
     median_cap = Int(rt_cfg[:median_scale_cap])
 
+    queued = queueEnabled(cfg)
+    results = queued ? computeQueue(cfg, groupKeys, groupFiles, groupCounts, maxEventID) : nothing
+
     # Metrics file
     fidm = open(metrics_file, "w")
     @printf(fidm, "# DDSync metrics
@@ -255,6 +267,7 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     @printf(fidm, "# STD_MIN_SIGMA=%g STD_APPLY_MIN_SIGMA=%s\n",STD_MIN_SIGMA,string(STD_APPLY_MIN_SIGMA))
     metrics_rows = NamedTuple[]
     metric_components = NamedTuple[]
+    @printf(fidm, "# STD_MAX_NRED=%d WORKERS=%d QUEUED=%s\n", STD_MAX_NRED, rt_cfg[:workers], string(queued))
     flush(fidm)
 
     overall_edges = 0
@@ -267,45 +280,16 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     theta_store = Vector{Any}(undef, nGroups)  # Dict{Int,Float32} or Vector{Float32}
     std_store   = Vector{Any}(undef, nGroups)  # Dict{Int,Float32} or Vector{Float32} or nothing
 
+    try
     for g in 1:nGroups
         key = groupKeys[g]
         n_edges = groupCounts[g]
         @printf("[%d/%d] Processing group %s (edges=%d)\n", g, nGroups, key, n_edges)
 
-        X = readGroupFile(groupFiles[g])  # 4 x nEdges Float32
-        gi = Int.(round.(X[1, :]))
-        gj = Int.(round.(X[2, :]))
-        gd = Float64.(X[3, :])
-        gc = Float64.(X[4, :])
-
-        overall_edges += length(gd)
-
-        w_base = similar(gd)
-        @inbounds for k in eachindex(gc)
-            cc = gc[k]
-            wb = (isfinite(cc) ? weight_fun_base(cc) : 0.0)
-            w_base[k] = (isfinite(wb) && wb > 0.0) ? wb : 0.0
-        end
-
+        overall_edges += n_edges
         (ev_all, theta_local, ref_local, std_local, deg_local, nodew_local,
-         keep_mask, wrob, sigma_hat, pseudo_info) = processStationPhaseGroup(
-            gi, gj, gd, w_base, maxEventID;
-            K_SIGMA=K_SIGMA, MIN_EDGES=MIN_EDGES, ROBUST_MIN_SCALE=ROBUST_MIN_SCALE,
-            IRLS_ITERS=IRLS_ITERS, C_HUBER=C_HUBER, IRLS_REL_TOL=IRLS_REL_TOL,
-            RIDGE_EPS=RIDGE_EPS,
-            EXPORT_THETA_STD=EXPORT_THETA_STD,
-            THETASTD_MODE=THETASTD_MODE, THETASTD_FALLBACK=THETASTD_FALLBACK,
-            STD_PROBES=STD_PROBES, STD_PROBE_DIST=STD_PROBE_DIST,
-            STD_BATCH=STD_BATCH, STD_REPORT_EVERY=STD_REPORT_EVERY,
-            STD_MAX_NRED=STD_MAX_NRED, STD_MIN_SIGMA=STD_MIN_SIGMA, STD_APPLY_MIN_SIGMA=STD_APPLY_MIN_SIGMA, STD_MIN_DIAGREL=STD_MIN_DIAGREL,
-            PSEUDO_WEIGHT_SOURCE=PSEUDO_WEIGHT_SOURCE, PSEUDO_WEIGHT_EPS=PSEUDO_WEIGHT_EPS,
-            THETASTD_SCALE_FIXED=THETASTD_SCALE_FIXED,
-            WRITE_ALT_NODEW_COL=WRITE_THETASTD_ALT_NODEW_COL,
-            STD_AUTO_PROBE=lowercase(String(get(std_cfg,:auto_probe,"hutch"))),
-            STD_MIN_PROBES=Int(std_cfg[:min_probes]), STD_REL_TOL=Float64(std_cfg[:rel_tol]),
-            STD_EXACT_MAX_NRED=Int(std_cfg[:exact_max_nred]),
-            STD_REPAIR_MAX_NODES=Int(std_cfg[:repair_max_nodes]), STD_UNCONVERGED=lowercase(String(std_cfg[:unconverged])),
-        )
+         keep_mask, wrob, sigma_hat, pseudo_info) = queued ? deserialize(results[g]) :
+            computeGroup(cfg, groupFiles[g], maxEventID)
 
         for info in pseudo_info.components
             # Keep only scalar diagnostics; do not retain per-node arrays for reporting.
@@ -368,7 +352,8 @@ function run(cfg::Dict{Symbol,Any}=config_default())
         sta, ph = splitKey(key)
 
         theta_fn = joinpath(thetadir, @sprintf("theta_%s_%s.txt", sta, ph))
-        writeThetaTriples(theta_fn, maxEventID, ev_all, theta_local, ref_local; theta_decimals=THETA_DECIMALS)
+        writeThetaTriples(theta_fn, maxEventID, ev_all, theta_local, ref_local;
+            theta_decimals=THETA_DECIMALS, compact=Bool(rt_cfg[:compact_theta]))
 
         if EXPORT_THETA_STD
             std_fn = joinpath(thetastd_dir, @sprintf("std_theta_%s_%s.txt", sta, ph))
@@ -379,7 +364,7 @@ function run(cfg::Dict{Symbol,Any}=config_default())
                 write_alt_nodew_col=WRITE_THETASTD_ALT_NODEW_COL,
                 thetastd_scale_fixed=THETASTD_SCALE_FIXED,
                 thetastd_weight_cap=THETASTD_WEIGHT_CAP,
-                thetastd_decimals=THETASTD_DECIMALS
+                thetastd_decimals=THETASTD_DECIMALS, compact=Bool(rt_cfg[:compact_theta])
             )
         end
 
@@ -389,7 +374,7 @@ function run(cfg::Dict{Symbol,Any}=config_default())
         decFiles[g] = dec_fn
 
         # Metrics row
-        pruned_pct = 100.0 * (length(gd) - n_kept) / max(length(gd), 1)
+        pruned_pct = 100.0 * (n_edges - n_kept) / max(n_edges, 1)
         if n_kept > 0
             rob_kept = wrob[keep_mask]
             r50 = median(rob_kept)
@@ -400,7 +385,7 @@ function run(cfg::Dict{Symbol,Any}=config_default())
             r50 = NaN; r05 = NaN; r95 = NaN; frac_dw = NaN
         end
 
-        push!(metrics_rows,(group=key,n_edges=length(gd),n_kept=n_kept,pruned_pct=pruned_pct,
+        push!(metrics_rows,(group=key,n_edges=n_edges,n_kept=n_kept,pruned_pct=pruned_pct,
             r50=r50,r05=r05,r95=r95,frac_dw=frac_dw,sigma_hat=sigma_hat))
 
         @printf("  kept=%d (%.2f%% pruned), sigma_hat=%.4g s, robust_w p05/p50/p95=%.3g/%.3g/%.3g\n",
@@ -412,7 +397,6 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     writeMetricsReport(fidm,metrics_rows,metric_components,
         (edges=overall_edges,kept=overall_kept,pruned_pct=overall_pruned_pct,
          pseudo_groups=nPseudoGroups,pseudo_components=nPseudoComps))
-    close(fidm)
     println()
     writeUncertaintySummary(stdout,metric_components;prefix="")
     by_group=uncertaintyByGroup(metric_components)
@@ -422,6 +406,9 @@ function run(cfg::Dict{Symbol,Any}=config_default())
             @printf("[STD GROUP ADVICE] %s: %s require review. See the group recommendations in %s.\n",
                 g.group,stdPercent(c.review,c.total),metrics_file)
         end
+    end
+    finally
+        close(fidm)
     end
 
     # Optional median scaling for thetaStd weights
@@ -663,6 +650,7 @@ function spoolGroups(infile_dt::String, tmpdir::String; prog_every::Int=2_000_00
                 key2idx[key] = g
                 push!(keys, key)
                 fn = joinpath(tmpdir, @sprintf("grp_%s.bin", sanitizeKey(key)))
+                fn in files && error("Station/phase keys collide after filename sanitization: $key")
                 push!(files, fn)
                 push!(counts, 0)
                 push!(fids, open(fn, "w"))
@@ -687,6 +675,7 @@ end
 
 function readGroupFile(fn::String)
     nbytes = filesize(fn)
+    nbytes % 16 == 0 || error("Group file $fn size not divisible by a 16-byte record.")
     nfloat = Int(nbytes ÷ 4)
     if nfloat % 4 != 0
         error("Group file $fn size not divisible by 4 floats.")
@@ -869,7 +858,7 @@ end
 # -------- Output writers --------
 
 function writeThetaTriples(fn::String, maxEventID::Int, ev_all::Vector{Int}, theta_local::Vector{Float64}, ref_local::Vector{Float64};
-    theta_decimals::Int=9)
+    theta_decimals::Int=9, compact::Bool=false)
 
     theta_decimals = max(theta_decimals, 0)
     theta_fmt = Printf.Format("%d %." * string(theta_decimals) * "f %.0f\n")
@@ -877,7 +866,7 @@ function writeThetaTriples(fn::String, maxEventID::Int, ev_all::Vector{Int}, the
     open(fn, "w") do io
         idx = 1
         n = length(ev_all)
-        for ev in 1:maxEventID
+        for ev in (compact ? ev_all : (1:maxEventID))
             if idx <= n && ev_all[idx] == ev
                 th = theta_local[idx]
                 rf = ref_local[idx]
@@ -886,6 +875,7 @@ function writeThetaTriples(fn::String, maxEventID::Int, ev_all::Vector{Int}, the
                 th = NaN
                 rf = NaN
             end
+            compact && !(isfinite(th) && isfinite(rf)) && continue
             print(io, Printf.format(theta_fmt, ev, th, rf))
         end
     end
@@ -898,7 +888,7 @@ function writeThetaStdWithDegree(fn::String, maxEventID::Int,
     write_alt_nodew_col::Bool=false,
     thetastd_scale_fixed::Float64=500.0,
     thetastd_weight_cap::Float64=1.0,
-    thetastd_decimals::Int=9)
+    thetastd_decimals::Int=9, compact::Bool=false)
 
     thetastd_decimals = max(thetastd_decimals, 0)
     fmt4 = Printf.Format("%d\t%." * string(thetastd_decimals) * "f\t%.0f\t%d\n")
@@ -908,7 +898,7 @@ function writeThetaStdWithDegree(fn::String, maxEventID::Int,
     open(fn, "w") do io
         idx = 1
         n = length(ev_all)
-        for ev in 1:maxEventID
+        for ev in (compact ? ev_all : (1:maxEventID))
             if idx <= n && ev_all[idx] == ev
                 s  = std_local[idx]
                 rf = ref_local[idx]
@@ -922,6 +912,7 @@ function writeThetaStdWithDegree(fn::String, maxEventID::Int,
                 nw = NaN
             end
 
+            compact && !isfinite(rf) && continue
             if write_weightcol
                 if !(isfinite(s) && s > 0.0)
                     wtheta = 0.0
@@ -1040,6 +1031,23 @@ end
 
 # -------- Core per-group processing --------
 
+# Preserve the former findall ordering while avoiding a scan of every edge for
+# every disconnected component. This changes grouping cost, not the fit.
+function componentMembers(comps,li,lj,keep)
+    order=unique(comps);index=Dict(c=>i for (i,c) in enumerate(order))
+    nodes=[Int[] for _ in order];edges=[Int[] for _ in order]
+    for i in eachindex(comps)
+        push!(nodes[index[comps[i]]],i)
+    end
+    for e in eachindex(keep)
+        if keep[e]
+            comps[li[e]]==comps[lj[e]] || error("Retained edge crosses component labels")
+            push!(edges[index[comps[li[e]]]],e)
+        end
+    end
+    return nodes,edges
+end
+
 function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{Float64}, w_base::Vector{Float64}, maxEventID::Int;
     K_SIGMA::Float64,
     MIN_EDGES::Int,
@@ -1081,9 +1089,10 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
 
     # First pass: initial component gate, then residual-based pruning.
     comps = uf_components(nNodes, li[keep_mask], lj[keep_mask])
-    for c in unique(comps)
-        nodes = findall(==(c), comps)
-        edges = findall(keep_mask .& (comps[li] .== c) .& (comps[lj] .== c))
+    node_groups, edge_groups = componentMembers(comps, li, lj, keep_mask)
+    for ci in eachindex(node_groups)
+        nodes = node_groups[ci]
+        edges = edge_groups[ci]
         if length(edges) < MIN_EDGES || length(edges) < length(nodes)
             keep_mask[edges] .= false
             continue
@@ -1104,9 +1113,10 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
 
     # References, fits and error estimates must describe the surviving graph.
     comps = uf_components(nNodes, li[keep_mask], lj[keep_mask])
-    for c in unique(comps)
-        nodes_c = findall(==(c), comps)
-        idx_e = findall(keep_mask .& (comps[li] .== c) .& (comps[lj] .== c))
+    node_groups, edge_groups = componentMembers(comps, li, lj, keep_mask)
+    for ci in eachindex(node_groups)
+        nodes_c = node_groups[ci]
+        idx_e = edge_groups[ci]
         n_c = length(nodes_c)
         # Repeat the microfamily gate after pruning; isolated rows stay NaN.
         if length(idx_e) < MIN_EDGES || length(idx_e) < n_c
