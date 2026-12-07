@@ -191,6 +191,7 @@ function run(cfg::Dict{Symbol,Any}=config_default())
         push!(sources, pick_manifest)
         for group in TOML.parsefile(pick_manifest)["groups"]
             push!(sources, joinpath(dirname(abspath(pick_manifest)),group["file"]))
+            haskey(group,"component_file") && push!(sources,joinpath(dirname(abspath(pick_manifest)),group["component_file"]))
         end
     end
     checkIndexOutputPaths(destinations, sources)
@@ -318,9 +319,14 @@ function run(cfg::Dict{Symbol,Any}=config_default())
             computeGroup(cfg, groupFiles[g], maxEventID, get(pick_groups,key,nothing))
 
         if haskey(pick_groups,key)
+            kept = get(pseudo_info,:picks_kept,0)
+            families = get(pseudo_info,:pick_datums,0)
             println(fidm, "# direct_picks group=",key," submitted=",div(filesize(pick_groups[key].file),24),
-                " kept=",get(pseudo_info,:picks_kept,0)," max_independent_contrasts=",max(0,get(pseudo_info,:picks_kept,0)-1),
-                " xc_scale_s=",pick_groups[key].scale)
+                " kept=",kept," max_independent_contrasts=",kept-families,
+                " xc_scale_s=",pick_groups[key].scale," retained_datums=",families)
+            for (ref,n) in get(pseudo_info,:picks_by_ref,Pair{Int,Int}[])
+                println(fidm,"# direct_pick_component group=",key," reference=",ref," kept=",n," rank=",n-1)
+            end
         end
         for info in pseudo_info.components
             # Keep only scalar diagnostics; do not retain per-node arrays for reporting.
@@ -1104,7 +1110,7 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
     WRITE_ALT_NODEW_COL::Bool=false,
     STD_MIN_PROBES::Int=128, STD_REL_TOL::Float64=0.10, STD_EXACT_MAX_NRED::Int=2048,
     STD_REPAIR_MAX_NODES::Int=128, STD_UNCONVERGED::String="keep", STD_AUTO_PROBE::String="hutch",
-    XC_COUNT::Int=length(gd), PICK_SCALE::Float64=0.0)
+    XC_COUNT::Int=length(gd), PICK_SCALE::Float64=0.0, COMPONENT_PICKS::Bool=false)
 
     ev_all = sort(unique(vcat(gi, gj)))
     nNodes = length(ev_all)
@@ -1120,7 +1126,29 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
     n_pseudo_comps = 0
 
     has_picks = XC_COUNT < length(gd)
-    datum_id = maxEventID + 1
+    picks_by_ref = Pair{Int,Int}[]
+    function drop_unanchored!()
+        counts=Dict{Int,Int}()
+        waveform=Set{Int}()
+        anchored=Set{Int}()
+        if COMPONENT_PICKS
+            for k in 1:XC_COUNT
+                keep_mask[k] && push!(waveform,gi[k],gj[k])
+            end
+        end
+        for k in XC_COUNT+1:length(gd)
+            keep_mask[k] || continue
+            hub=gj[k]
+            counts[hub]=get(counts,hub,0)+1
+            gi[k] in waveform && push!(anchored,hub)
+        end
+        for k in XC_COUNT+1:length(gd)
+            hub=gj[k]
+            if get(counts,hub,0)<2 || (COMPONENT_PICKS && !(hub in anchored))
+                keep_mask[k]=false
+            end
+        end
+    end
     # A calibrated group of direct arrivals supplies its own error scale even when
     # its graph is a tree. XC-only components retain the usual cycle requirement.
     function admissible(nodes, edges)
@@ -1128,13 +1156,19 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
         return length(edges) >= length(nodes) || (has_picks && count(>(XC_COUNT),edges)>=2)
     end
     function reference(nodes,degree)
-        if has_picks && ev_all[last(nodes)] == datum_id
+        if has_picks && ev_all[last(nodes)] > maxEventID
+            if COMPONENT_PICKS
+                ref=ev_all[last(nodes)]-maxEventID
+                pos=searchsortedfirst(nodes,map[ref])
+                pos<=length(nodes) && nodes[pos]==map[ref] && return pos
+            end
             return argmax(view(degree,1:length(degree)-1))
         end
         return argmax(degree)
     end
 
     # First pass: initial component gate, then residual-based pruning.
+    has_picks && drop_unanchored!()
     comps = uf_components(nNodes, li[keep_mask], lj[keep_mask])
     node_groups, edge_groups = componentMembers(comps, li, lj, keep_mask)
     for ci in eachindex(node_groups)
@@ -1149,7 +1183,7 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
         degree = nodeDegrees(length(nodes), a, b)
         pin = reference(nodes,degree)
         free = [i for i in eachindex(nodes) if i != pin]
-        datum = has_picks && ev_all[last(nodes)] == datum_id ? length(nodes) : 0
+        datum = has_picks && ev_all[last(nodes)] > maxEventID ? length(nodes) : 0
         theta = solvePinnedLS(length(nodes), a, b, gd[edges], w_base[edges], pin, free, RIDGE_EPS; datum_node=datum)
         r = theta[a] .- theta[b] .- gd[edges]
         if has_picks && any(>(XC_COUNT),edges)
@@ -1165,9 +1199,7 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
         end
     end
 
-    if has_picks && count(view(keep_mask,XC_COUNT+1:length(gd))) < 2
-        keep_mask[XC_COUNT+1:end] .= false
-    end
+    has_picks && drop_unanchored!()
 
     # References, fits and error estimates must describe the surviving graph.
     comps = uf_components(nNodes, li[keep_mask], lj[keep_mask])
@@ -1247,9 +1279,10 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
             # A degree-only fallback can understate a lone weak pick by orders of
             # magnitude. The diagonal precision supplies a conditional lower bound.
             lowerBoundPickFallback!(std_c,info,a,b,w_eff,sigma_used,RIDGE_EPS)
-            real = public_ids .!= datum_id
+            real = public_ids .<= maxEventID
             public_ids = public_ids[real]
             info = publicPickInfo(info,real)
+            push!(picks_by_ref,ref=>count(>(XC_COUNT),idx_e))
         end
         push!(diagnostics,merge(info,(ref=ref,nodes=length(public_ids),event_ids=public_ids,
             sigma_hat=sigma_hat,sigma_std=sigma_used)))
@@ -1262,12 +1295,13 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
     sigma_hat_global = isempty(finite_sigmas) ? NaN : median(finite_sigmas)
     pseudo_info = (used_pseudo=n_pseudo_comps > 0, n_pseudo_comps=n_pseudo_comps, components=diagnostics)
     if has_picks
-        # The datum is internal and last in sorted event order. Pass 2 has one
-        # decision for each input XC record, with no constructed pick-pair rows.
+        # All fitted datums sort beyond the real catalog IDs.
+        nreal=searchsortedlast(ev_all,maxEventID)
         for arr in (ev_all,theta_local,ref_local,std_local,deg_local,nodew_local)
-            pop!(arr)
+            resize!(arr,nreal)
         end
-        pseudo_info=merge(pseudo_info,(picks_kept=count(view(keep_mask,XC_COUNT+1:length(gd))),))
+        pseudo_info=merge(pseudo_info,(picks_kept=count(view(keep_mask,XC_COUNT+1:length(gd))),
+            pick_datums=length(picks_by_ref),picks_by_ref=picks_by_ref))
         resize!(keep_mask,XC_COUNT);resize!(wrob_full,XC_COUNT)
     end
     return ev_all, theta_local, ref_local, std_local, deg_local, nodew_local,

@@ -1,9 +1,42 @@
 # Each observed arrival has one independent timing error, conditional on its seed origin.
-# Eliminating a common unknown datum gives diag(w) - w*w'/sum(w), of rank N-1.
+# Eliminating an unknown datum gives diag(w) - w*w'/sum(w) within that datum.
 struct PickGroup
     file::String
     fingerprint::String
     scale::Float64
+    members::String
+    member_digest::String
+    largest::Int
+end
+PickGroup(file, fingerprint, scale) = PickGroup(file,fingerprint,scale,"","",0)
+
+function preparePickMembership(row, manifest, index, dir, key)
+    path = joinpath(dirname(abspath(manifest)),row["component_file"])
+    fileDigest(path) == row["component_sha256"] || error("Component checksum mismatch for $key")
+    normalized = joinpath(dir,key*".members")
+    families = Dict{Int,Int}()
+    sizes = Dict{Int,Int}()
+    external_refs = Dict{Int,BigInt}()
+    open(normalized,"w") do out
+        for (line,text) in enumerate(eachline(path))
+            catalogComment(text) && continue
+            f = split(text)
+            length(f)==2 || error("$path:$line: expected original event and component reference IDs")
+            event, ref = (canonicalEventID(x,"$path:$line") for x in f)
+            i, r = index.internal[event], index.internal[ref]
+            haskey(families,i) && error("$path:$line: duplicate waveform member $event")
+            families[i] = r
+            sizes[r] = get(sizes,r,0)+1
+            haskey(external_refs,r) || (external_refs[r] = parse(BigInt,ref))
+            write(out,Int64(i),Int64(r))
+        end
+    end
+    isempty(sizes) && error("No waveform component for $key")
+    all(r -> get(families,r,0)==r, keys(sizes)) || error("Component reference outside its family for $key")
+    host = first(sort!(collect(keys(sizes)); by=r->(-sizes[r],external_refs[r])))
+    declared = canonicalEventID(string(row["largest_xc_reference"]),key)
+    index.internal[declared]==host || error("Largest waveform component disagrees for $key")
+    return normalized,fileDigest(normalized),host
 end
 
 function catalogOrigins(path, index)
@@ -25,6 +58,8 @@ function preparePickGroups(manifest, catalog, index, tmpdir, keys, files, counts
     groups = Dict{String,PickGroup}()
     isempty(manifest) && return groups
     spec = TOML.parsefile(manifest)
+    scope = get(spec,"datum_scope","station_phase")
+    scope in ("station_phase","waveform_component") || error("Unknown pick datum_scope: $scope")
     basis = spec["time_basis"]
     basis in ("arrival_epoch_s", "travel_time_s") || error("Unknown pick time_basis: $basis")
     origins = basis == "arrival_epoch_s" ? catalogOrigins(catalog, index) : nothing
@@ -61,7 +96,13 @@ function preparePickGroups(manifest, catalog, index, tmpdir, keys, files, counts
                 write(out,Int64(i),tt,s)
             end
         end
-        groups[key]=PickGroup(spool,fileDigest(spool),s0)
+        if scope=="waveform_component"
+            membership,digest,host=preparePickMembership(row,manifest,index,dir,key)
+            groups[key]=PickGroup(spool,fileDigest(spool),s0,membership,digest,host)
+        else
+            haskey(row,"component_file") && error("Set datum_scope for a component membership table")
+            groups[key]=PickGroup(spool,fileDigest(spool),s0)
+        end
         if !(key in existing)
             empty_spool=joinpath(dir,key*".empty")
             touch(empty_spool)
@@ -75,17 +116,58 @@ function appendPicks!(gi,gj,gd,weights,pick::PickGroup,datum)
     fileDigest(pick.file)==pick.fingerprint || error("Pick spool changed")
     n, tail = divrem(filesize(pick.file), 24)
     tail == 0 || error("Truncated pick spool")
+    scoped = !isempty(pick.members)
+    families = Dict{Int,Int}()
+    observed = Set{Int}()
+    if scoped
+        fileDigest(pick.members)==pick.member_digest || error("Waveform membership changed")
+        open(pick.members) do io
+            while !eof(io)
+                i=Int(read(io,Int64)); r=Int(read(io,Int64))
+                families[i]=r
+            end
+        end
+        position=Dict(i=>k for (k,i) in enumerate(keys(families)))
+        parent=collect(1:length(position)); ranks=zeros(Int,length(position))
+        # Keep the original waveform row indices for the second-pass export.
+        # A raw link rejected between two established families cannot merge their datums.
+        for e in eachindex(weights)
+            weights[e]>0 && isfinite(gd[e]) || continue
+            i,j = gi[e],gj[e]
+            push!(observed,i,j)
+            left,right=get(families,i,0),get(families,j,0)
+            if left != right
+                weights[e]=0.0
+            elseif left != 0
+                union!(parent,ranks,position[i],position[j])
+            end
+        end
+        all(i->i in observed,keys(families)) || error("Component table contains an event without a waveform observation")
+        all(find_root(parent,position[i])==find_root(parent,position[r]) for (i,r) in families) ||
+            error("Component table joins disconnected waveform events")
+    end
     n < 2 && return 0
     t = Float64[]
+    by_family=Dict{Int,Vector{Int}}()
     open(pick.file,"r") do io
         for _ in 1:n
             i = Int(read(io,Int64)); tt=read(io,Float64); s=read(io,Float64)
+            ref = scoped ? get(families,i,pick.largest) : 1
+            scoped && i in observed && !haskey(families,i) &&
+                error("Pick on a waveform event with unresolved component membership: $i")
             w=(pick.scale/s)^2
             isfinite(w) && w>0 || error("Unsupported pick precision")
-            push!(gi,i); push!(gj,datum); push!(t,tt); push!(weights,w)
+            push!(gi,i); push!(gj,datum-1+ref); push!(t,tt); push!(weights,w)
+            push!(get!(() -> Int[],by_family,ref),length(t))
         end
     end
-    append!(gd,t .- median(t)) # centering only changes the arbitrary fitted datum
+    for rows in values(by_family)
+        center=median(view(t,rows))
+        for j in rows
+            t[j]-=center
+        end
+    end
+    append!(gd,t)
     return n
 end
 

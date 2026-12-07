@@ -6,6 +6,8 @@ This directory contains the primary DDSync implementation. Use the Julia command
 
 DDSync fits each station and phase separately. Within a connected group of events, `theta(i) - theta(j)` gives the synchronized time difference for a retained pair. Julia accepts external integer event IDs and maps them automatically when needed. [Repository overview](../README.md) · [MATLAB manual](../DDSync/README.md)
 
+For direct arrival picks, the pick manifest can give every waveform component its own fitted timing offset. A pick on a waveform member stays in that component. A pick on an event with no waveform links at the station and phase can join the largest component. The guide specifies the membership table, anchor and rank checks. [Direct picks and component references](../docs/direct-picks.md#keeping-independent-waveform-components)
+
 ## Find what you need
 
 | Task | Start here |

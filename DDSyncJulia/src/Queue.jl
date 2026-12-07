@@ -1,7 +1,7 @@
 # Optional SCSN worker queue. Each process owns a complete station+phase group;
 # neither the fit nor uncertainty arithmetic is split across workers.
 fileDigest(path) = open(io -> bytes2hex(sha256(io)), path)
-const QUEUE_FORMAT_VERSION = 4
+const QUEUE_FORMAT_VERSION = 5
 const QUEUE_SOURCE_DIGEST = bytes2hex(sha256(join(
     [fileDigest(joinpath(@__DIR__, name)) for name in
         ("DDSync.jl", "EventIDs.jl", "Uncertainty.jl", "Metrics.jl", "Picks.jl", "Queue.jl")], ':')))
@@ -60,6 +60,7 @@ function computeGroup(cfg, path, maxEventID, pick=nothing)
     n_picks = isnothing(pick) ? 0 : appendPicks!(gi, gj, gd, weights, pick, maxEventID+1)
     return processStationPhaseGroup(gi, gj, gd, weights, maxEventID;
         XC_COUNT=nxc, PICK_SCALE=n_picks>0 ? pick.scale : 0.0,
+        COMPONENT_PICKS=!isnothing(pick) && !isempty(pick.members),
         K_SIGMA=Float64(robust[:K_SIGMA]), MIN_EDGES=Int(robust[:MIN_EDGES]), ROBUST_MIN_SCALE=Float64(robust[:min_scale]),
         IRLS_ITERS=Int(irls[:iters]), C_HUBER=Float64(irls[:C_HUBER]), IRLS_REL_TOL=Float64(irls[:rel_tol]),
         RIDGE_EPS=Float64(cfg[:numeric][:RIDGE_EPS]), EXPORT_THETA_STD=Bool(s[:export]),
@@ -94,7 +95,8 @@ function queueSignature(cfg; source_digest=QUEUE_SOURCE_DIGEST, picks=Dict())
     print(io, ";catalog=", fileDigest(String(cfg[:io][:catalog_file])))
     for key in sort!(collect(keys(picks)))
         row=picks[key]
-        print(io, ";picks=", repr(key), ":", row.fingerprint, ":", repr(row.scale))
+        print(io, ";picks=", repr(key), ":", row.fingerprint, ":", repr(row.scale),
+            ":", row.member_digest, ":", row.largest)
     end
     return bytes2hex(sha256(take!(io)))
 end
