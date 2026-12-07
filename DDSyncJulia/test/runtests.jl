@@ -168,3 +168,5 @@ include("metrics_reporting.jl")
 include("cholesky_uncertainty.jl")
 
 include("queue.jl")
+
+include("direct_picks.jl")

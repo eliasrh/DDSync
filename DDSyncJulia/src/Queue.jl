@@ -1,10 +1,10 @@
 # Optional SCSN worker queue. Each process owns a complete station+phase group;
 # neither the fit nor uncertainty arithmetic is split across workers.
 fileDigest(path) = open(io -> bytes2hex(sha256(io)), path)
-const QUEUE_FORMAT_VERSION = 3
+const QUEUE_FORMAT_VERSION = 4
 const QUEUE_SOURCE_DIGEST = bytes2hex(sha256(join(
     [fileDigest(joinpath(@__DIR__, name)) for name in
-        ("DDSync.jl", "EventIDs.jl", "Uncertainty.jl", "Metrics.jl", "Queue.jl")], ':')))
+        ("DDSync.jl", "EventIDs.jl", "Uncertainty.jl", "Metrics.jl", "Picks.jl", "Queue.jl")], ':')))
 
 queueEnabled(cfg) = cfg[:runtime][:workers] > 1 || !isempty(String(cfg[:runtime][:queue_dir]))
 
@@ -44,7 +44,7 @@ function loadCheckedSpools(manifest, dt, catalog)
     return keys, files, counts
 end
 
-function computeGroup(cfg, path, maxEventID)
+function computeGroup(cfg, path, maxEventID, pick=nothing)
     X = readGroupFile(path)
     # Spools use exact Float32 sequential IDs, never original catalog IDs.
     all(x -> isfinite(x) && isinteger(x) && 1 <= x <= maxEventID, @view(X[1:2,:])) || error("Invalid spool event ID")
@@ -56,7 +56,10 @@ function computeGroup(cfg, path, maxEventID)
         isfinite(wb) && wb > 0 ? wb : 0.0
     end
     robust = cfg[:robust]; irls = cfg[:irls]; s = cfg[:std]; out = cfg[:output]
+    nxc = length(gd)
+    n_picks = isnothing(pick) ? 0 : appendPicks!(gi, gj, gd, weights, pick, maxEventID+1)
     return processStationPhaseGroup(gi, gj, gd, weights, maxEventID;
+        XC_COUNT=nxc, PICK_SCALE=n_picks>0 ? pick.scale : 0.0,
         K_SIGMA=Float64(robust[:K_SIGMA]), MIN_EDGES=Int(robust[:MIN_EDGES]), ROBUST_MIN_SCALE=Float64(robust[:min_scale]),
         IRLS_ITERS=Int(irls[:iters]), C_HUBER=Float64(irls[:C_HUBER]), IRLS_REL_TOL=Float64(irls[:rel_tol]),
         RIDGE_EPS=Float64(cfg[:numeric][:RIDGE_EPS]), EXPORT_THETA_STD=Bool(s[:export]),
@@ -81,7 +84,7 @@ function stableConfig(io, x)
     end
 end
 
-function queueSignature(cfg; source_digest=QUEUE_SOURCE_DIGEST)
+function queueSignature(cfg; source_digest=QUEUE_SOURCE_DIGEST, picks=Dict())
     io = IOBuffer()
     print(io, "format=", QUEUE_FORMAT_VERSION, ";julia=", VERSION, ";machine=", Sys.MACHINE, ";source=", source_digest)
     for key in (:weights, :robust, :irls, :numeric, :std, :output)
@@ -89,6 +92,10 @@ function queueSignature(cfg; source_digest=QUEUE_SOURCE_DIGEST)
     end
     print(io, ";seed=", cfg[:runtime][:random_seed])
     print(io, ";catalog=", fileDigest(String(cfg[:io][:catalog_file])))
+    for key in sort!(collect(keys(picks)))
+        row=picks[key]
+        print(io, ";picks=", repr(key), ":", row.fingerprint, ":", repr(row.scale))
+    end
     return bytes2hex(sha256(take!(io)))
 end
 
@@ -182,7 +189,7 @@ function queueCompute(job)
             open(joinpath(dir,"worker.log"), "w") do log
                 redirect_stdout(log) do
                     redirect_stderr(log) do
-                        result = computeGroup(cfg, path, job.n)
+                        result = computeGroup(cfg, path, job.n, get(job,:pick,nothing))
                     end
                 end
             end
@@ -218,7 +225,7 @@ function queueCompute(job)
     end
 end
 
-function computeQueue(cfg, keys, files, counts, n)
+function computeQueue(cfg, keys, files, counts, n; picks=Dict())
     validateStdConfig(cfg[:std]); validateQueueConfig(cfg)
     length(keys) == length(files) == length(counts) || error("Queue group count mismatch")
     length(unique(keys)) == length(keys) || error("Repeated queue key")
@@ -243,8 +250,8 @@ function computeQueue(cfg, keys, files, counts, n)
             mkdir(lock); push!(locks,lock)
             write(joinpath(lock,"owner.txt"), "$(gethostname()) $(getpid()) $(get(ENV,"SLURM_JOB_ID","local"))\n")
         end
-        signature = queueSignature(cfg)
-        jobs = [(cfg=cfg, key=keys[i], path=abspath(files[i]), edges=counts[i], n=n,
+        signature = queueSignature(cfg; picks=picks)
+        jobs = [(cfg=cfg, key=keys[i], path=abspath(files[i]), edges=counts[i], n=n, pick=get(picks,keys[i],nothing),
             dir=joinpath(root,signature,bytes2hex(sha256(keys[i]))), signature=signature,
             source_digest=QUEUE_SOURCE_DIGEST) for i in eachindex(keys)]
         order = sortperm(counts; rev=true)

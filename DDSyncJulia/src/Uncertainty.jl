@@ -14,12 +14,17 @@ function validateStdConfig(cfg)
     isfinite(cfg[:rel_tol]) && cfg[:rel_tol] > 0 || error("std.rel_tol must be finite and positive")
 end
 
-function uncertaintyLaplacian(n, a, b, w, free, ridge)
+function ridgePenalty(free, ridge, datum_node)
+    datum_node == 0 && return ridge * speye(length(free))
+    return spdiagm(0 => [i == datum_node ? 0.0 : ridge for i in free])
+end
+
+function uncertaintyLaplacian(n, a, b, w, free, ridge; datum_node=0)
     valid = isfinite.(w) .& (w .> 0)
     aa=a[valid]; bb=b[valid]; ww=w[valid]
     W = sparse(vcat(aa,bb), vcat(bb,aa), vcat(ww,ww), n,n)
     L = spdiagm(0 => vec(sum(W,dims=2))) - W
-    return L[free,free] + ridge * speye(length(free))
+    return L[free,free] + ridgePenalty(free,ridge,datum_node)
 end
 
 # Empirical errors, not simultaneous confidence bounds. Test each entry separately.
@@ -199,7 +204,7 @@ function estimateThetaStdExact(n,a,b,w,pin,free,ridge,sigma,minSigma,applyMinSig
     end
 end
 
-function estimateThetaStd(n,a,b,w,pin,free,ridge,sigma,opts; pseudo_weight=fill(NaN,n))
+function estimateThetaStd(n,a,b,w,pin,free,ridge,sigma,opts; pseudo_weight=fill(NaN,n), datum_node=0)
     nr=length(free); out=fill(NaN,n); out[pin]=0.0
     methods=fill("unavailable",n); methods[pin]="reference"; rel_se=fill(NaN,n)
     reason="requested"; probes=0; max_rel_se=NaN; repaired=0; attempted=0
@@ -218,7 +223,7 @@ function estimateThetaStd(n,a,b,w,pin,free,ridge,sigma,opts; pseudo_weight=fill(
         elseif mode in ("hutch","cholesky") && (opts.probes<=0 || nr>opts.max_nred)
             reason=opts.probes<=0 ? "disabled_probes" : "size_limit"
         else
-            L=uncertaintyLaplacian(n,a,b,w,free,ridge)
+            L=uncertaintyLaplacian(n,a,b,w,free,ridge; datum_node=datum_node)
             F=try cholesky(Symmetric(L)) catch err
                 err isa InterruptException && rethrow()
                 nothing

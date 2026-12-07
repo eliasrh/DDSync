@@ -88,8 +88,9 @@ function checkIndexOutputPaths(paths, inputs::Vector{String})
     resolved(p) = ispath(p) ? realpath(p) : joinpath(realpath(dirname(abspath(p))), basename(p))
     destinations = [resolved(p) for p in paths]
     length(unique(destinations)) == length(destinations) || error("DDSync output paths overlap.")
+    destination_set = Set(destinations)
     for source in inputs
-        resolved(source) in destinations && error("An output would overwrite input $source; choose different output paths.")
+        resolved(source) in destination_set && error("An output would overwrite input $source; choose different output paths.")
     end
 end
 

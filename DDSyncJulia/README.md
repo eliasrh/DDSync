@@ -1,5 +1,7 @@
 # DDSync for Julia
 
+[Use direct station picks together with waveform differential times](../docs/direct-picks.md)
+
 This directory contains the primary DDSync implementation. Use the Julia command-line runner to turn an event catalog and pairwise differential travel times (`dt.cc`) into synchronized times, relative arrival times (`theta`) and their estimated uncertainties.
 
 DDSync fits each station and phase separately. Within a connected group of events, `theta(i) - theta(j)` gives the synchronized time difference for a retained pair. Julia accepts external integer event IDs and maps them automatically when needed. [Repository overview](../README.md) · [MATLAB manual](../DDSync/README.md)

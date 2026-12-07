@@ -19,12 +19,14 @@ using SparseArrays
 using LinearAlgebra
 using Statistics
 using Random
+using Dates
 using Printf
 using SHA, Serialization, Distributed, TOML, Sockets
 
 include("EventIDs.jl")
 include("Uncertainty.jl")
 include("Metrics.jl")
+include("Picks.jl")
 include("Queue.jl")
 
 # ---------------------------- Public API ----------------------------
@@ -47,6 +49,8 @@ function config_default()
         :metrics_file  => "sync_metrics.txt",
         :out_dt_sync   => "dt_sync.cc",
     )
+
+    cfg[:picks] = Dict{Symbol,Any}(:manifest => "")
 
     cfg[:weights] = Dict{Symbol,Any}(
         :base_mode => "cc",   # "cc" | "cc2" | "ones"
@@ -181,7 +185,15 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     else
         println("Event IDs already form 1:$maxEventID; preserving the existing IDs.")
     end
-    checkIndexOutputPaths(destinations, [infile_dt, catalog_file])
+    pick_manifest = String(get(get(cfg, :picks, Dict()), :manifest, ""))
+    sources = [infile_dt, catalog_file]
+    if !isempty(pick_manifest)
+        push!(sources, pick_manifest)
+        for group in TOML.parsefile(pick_manifest)["groups"]
+            push!(sources, joinpath(dirname(abspath(pick_manifest)),group["file"]))
+        end
+    end
+    checkIndexOutputPaths(destinations, sources)
 
     @printf("Pass 1: streaming %s and spooling groups...\n", infile_dt)
     manifest = String(rt_cfg[:spool_manifest])
@@ -189,6 +201,20 @@ function run(cfg::Dict{Symbol,Any}=config_default())
         spoolGroups(infile_dt, tmpdir; event_index=event_index,
             prog_every=Int(rt_cfg[:prog_every_lines]), print_new_groups=Bool(rt_cfg[:print_new_groups])) :
         loadCheckedSpools(manifest, infile_dt, catalog_file)
+    pick_groups = preparePickGroups(pick_manifest,catalog_file,event_index,tmpdir,groupKeys,groupFiles,groupCounts)
+    if !isempty(pick_groups)
+        allunique(sanitizeKey.(groupKeys)) || error("Station-phase file names collide after sanitization")
+        generated = String[]
+        for key in groupKeys
+            push!(generated, joinpath(thetadir,"theta_"*key*".txt"))
+            if Bool(std_cfg[:export])
+                push!(generated, joinpath(thetastd_dir,"std_theta_"*key*".txt"))
+                push!(generated, joinpath(thetastd_dir,"std_quality_"*key*".txt"))
+            end
+            push!(generated, joinpath(tmpdir,"dec_"*sanitizeKey(key)*".bin"))
+        end
+        checkIndexOutputPaths(vcat(destinations,generated),sources)
+    end
     nGroups = length(groupKeys)
     event_index.remapped && writeIndexFiles(catalog_file, event_index, index_paths)
     @printf("Found %d station+phase groups.\n", nGroups)
@@ -246,7 +272,7 @@ function run(cfg::Dict{Symbol,Any}=config_default())
     median_cap = Int(rt_cfg[:median_scale_cap])
 
     queued = queueEnabled(cfg)
-    results = queued ? computeQueue(cfg, groupKeys, groupFiles, groupCounts, maxEventID) : nothing
+    results = queued ? computeQueue(cfg, groupKeys, groupFiles, groupCounts, maxEventID; picks=pick_groups) : nothing
 
     # Metrics file
     fidm = open(metrics_file, "w")
@@ -289,8 +315,13 @@ function run(cfg::Dict{Symbol,Any}=config_default())
         overall_edges += n_edges
         (ev_all, theta_local, ref_local, std_local, deg_local, nodew_local,
          keep_mask, wrob, sigma_hat, pseudo_info) = queued ? deserialize(results[g]) :
-            computeGroup(cfg, groupFiles[g], maxEventID)
+            computeGroup(cfg, groupFiles[g], maxEventID, get(pick_groups,key,nothing))
 
+        if haskey(pick_groups,key)
+            println(fidm, "# direct_picks group=",key," submitted=",div(filesize(pick_groups[key].file),24),
+                " kept=",get(pseudo_info,:picks_kept,0)," max_independent_contrasts=",max(0,get(pseudo_info,:picks_kept,0)-1),
+                " xc_scale_s=",pick_groups[key].scale)
+        end
         for info in pseudo_info.components
             # Keep only scalar diagnostics; do not retain per-node arrays for reporting.
             compact = (; (k=>getproperty(info,k) for k in propertynames(info)
@@ -1072,7 +1103,8 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
     THETASTD_SCALE_FIXED::Float64,
     WRITE_ALT_NODEW_COL::Bool=false,
     STD_MIN_PROBES::Int=128, STD_REL_TOL::Float64=0.10, STD_EXACT_MAX_NRED::Int=2048,
-    STD_REPAIR_MAX_NODES::Int=128, STD_UNCONVERGED::String="keep", STD_AUTO_PROBE::String="hutch")
+    STD_REPAIR_MAX_NODES::Int=128, STD_UNCONVERGED::String="keep", STD_AUTO_PROBE::String="hutch",
+    XC_COUNT::Int=length(gd), PICK_SCALE::Float64=0.0)
 
     ev_all = sort(unique(vcat(gi, gj)))
     nNodes = length(ev_all)
@@ -1087,28 +1119,54 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
     component_sigmas = Float64[]
     n_pseudo_comps = 0
 
+    has_picks = XC_COUNT < length(gd)
+    datum_id = maxEventID + 1
+    # A calibrated group of direct arrivals supplies its own error scale even when
+    # its graph is a tree. XC-only components retain the usual cycle requirement.
+    function admissible(nodes, edges)
+        length(edges) >= MIN_EDGES || return false
+        return length(edges) >= length(nodes) || (has_picks && count(>(XC_COUNT),edges)>=2)
+    end
+    function reference(nodes,degree)
+        if has_picks && ev_all[last(nodes)] == datum_id
+            return argmax(view(degree,1:length(degree)-1))
+        end
+        return argmax(degree)
+    end
+
     # First pass: initial component gate, then residual-based pruning.
     comps = uf_components(nNodes, li[keep_mask], lj[keep_mask])
     node_groups, edge_groups = componentMembers(comps, li, lj, keep_mask)
     for ci in eachindex(node_groups)
         nodes = node_groups[ci]
         edges = edge_groups[ci]
-        if length(edges) < MIN_EDGES || length(edges) < length(nodes)
+        if !admissible(nodes,edges)
             keep_mask[edges] .= false
             continue
         end
         localmap = Dict(node => i for (i,node) in enumerate(nodes))
         a = [localmap[li[e]] for e in edges]; b = [localmap[lj[e]] for e in edges]
         degree = nodeDegrees(length(nodes), a, b)
-        pin = argmax(degree)
+        pin = reference(nodes,degree)
         free = [i for i in eachindex(nodes) if i != pin]
-        theta = solvePinnedLS(length(nodes), a, b, gd[edges], w_base[edges], pin, free, RIDGE_EPS)
+        datum = has_picks && ev_all[last(nodes)] == datum_id ? length(nodes) : 0
+        theta = solvePinnedLS(length(nodes), a, b, gd[edges], w_base[edges], pin, free, RIDGE_EPS; datum_node=datum)
         r = theta[a] .- theta[b] .- gd[edges]
-        scale = 1.4826 * mad1(r)
-        if scale == 0.0 || !isfinite(scale)
-            scale = max(ROBUST_MIN_SCALE, std(r))
+        if has_picks && any(>(XC_COUNT),edges)
+            cc = edges .<= XC_COUNT
+            scale = mixedScale(r, w_base[edges], cc, PICK_SCALE, ROBUST_MIN_SCALE)
+            keep_mask[edges] .= abs.(mixedResiduals(r,w_base[edges],cc)) .<= K_SIGMA*scale
+        else
+            scale = 1.4826 * mad1(r)
+            if scale == 0.0 || !isfinite(scale)
+                scale = max(ROBUST_MIN_SCALE, std(r))
+            end
+            keep_mask[edges] .= abs.(r) .<= K_SIGMA * max(scale, ROBUST_MIN_SCALE)
         end
-        keep_mask[edges] .= abs.(r) .<= K_SIGMA * max(scale, ROBUST_MIN_SCALE)
+    end
+
+    if has_picks && count(view(keep_mask,XC_COUNT+1:length(gd))) < 2
+        keep_mask[XC_COUNT+1:end] .= false
     end
 
     # References, fits and error estimates must describe the surviving graph.
@@ -1119,7 +1177,7 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
         idx_e = edge_groups[ci]
         n_c = length(nodes_c)
         # Repeat the microfamily gate after pruning; isolated rows stay NaN.
-        if length(idx_e) < MIN_EDGES || length(idx_e) < n_c
+        if !admissible(nodes_c,idx_e)
             keep_mask[idx_e] .= false
             continue
         end
@@ -1127,18 +1185,26 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
         a = [mapc[li[e]] for e in idx_e]; b = [mapc[lj[e]] for e in idx_e]
         dt_k = gd[idx_e]; wb_k = w_base[idx_e]
         deg_kept = nodeDegrees(n_c, a, b)
-        pin = argmax(deg_kept) # highest surviving degree; ties use smallest event ID
+        mixed = has_picks && any(>(XC_COUNT), idx_e)
+        datum = mixed ? n_c : 0
+        cc = mixed ? idx_e .<= XC_COUNT : nothing
+        pin = reference(nodes_c,deg_kept) # always a real event
         keep_idx = [i for i in 1:n_c if i != pin]
         w_eff = copy(wb_k); wrob_c = ones(length(idx_e))
-        theta_c = solvePinnedLS(n_c, a, b, dt_k, w_eff, pin, keep_idx, RIDGE_EPS)
+        theta_c = solvePinnedLS(n_c, a, b, dt_k, w_eff, pin, keep_idx, RIDGE_EPS; datum_node=datum)
         Jprev = Inf
         for it in 1:IRLS_ITERS
             r = theta_c[a] .- theta_c[b] .- dt_k
-            scale = max(residualScale(r, w_eff), ROBUST_MIN_SCALE)
-            wrob_c = huberWeight(r ./ scale, C_HUBER)
+            if mixed
+                scale = mixedScale(r,w_eff,cc,PICK_SCALE,ROBUST_MIN_SCALE)
+                wrob_c = huberWeight(mixedResiduals(r,wb_k,cc) ./ scale, C_HUBER)
+            else
+                scale = max(residualScale(r, w_eff), ROBUST_MIN_SCALE)
+                wrob_c = huberWeight(r ./ scale, C_HUBER)
+            end
             w_eff = wb_k .* wrob_c
             # Always solve with the weights that will be exported/used for covariance.
-            theta_c = solvePinnedLS(n_c, a, b, dt_k, w_eff, pin, keep_idx, RIDGE_EPS)
+            theta_c = solvePinnedLS(n_c, a, b, dt_k, w_eff, pin, keep_idx, RIDGE_EPS; datum_node=datum)
             r = theta_c[a] .- theta_c[b] .- dt_k
             J = sum(w_eff .* r.^2)
             if isfinite(Jprev) && abs(Jprev - J) <= IRLS_REL_TOL * max(Jprev, eps())
@@ -1147,7 +1213,11 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
             Jprev = J
         end
         r = theta_c[a] .- theta_c[b] .- dt_k
-        sigma_hat = residualScale(r, w_eff)
+        sigma_hat = mixed ? (count(cc)>1 ? residualScale(r[cc],w_eff[cc]) : NaN) : residualScale(r,w_eff)
+        sigma_used = sigmaForThetaStd(sigma_hat,STD_MIN_SIGMA,STD_APPLY_MIN_SIGMA)
+        if mixed
+            sigma_used = max(PICK_SCALE,isfinite(sigma_used) ? sigma_used : 0.0)
+        end
         push!(component_sigmas, sigma_hat)
         deg_local[nodes_c] .= deg_kept
 
@@ -1168,12 +1238,21 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
             exact_max_nred=STD_EXACT_MAX_NRED,repair_max_nodes=STD_REPAIR_MAX_NODES,unconverged=STD_UNCONVERGED)
         weight_proxy=1.0 ./ (max.(nodew_c,PSEUDO_WEIGHT_EPS).*THETASTD_SCALE_FIXED)
         std_c,info=estimateThetaStd(n_c,a,b,w_eff,pin,keep_idx,RIDGE_EPS,
-            sigmaForThetaStd(sigma_hat,STD_MIN_SIGMA,STD_APPLY_MIN_SIGMA),opts;pseudo_weight=weight_proxy)
+            sigma_used,opts;pseudo_weight=weight_proxy,datum_node=datum)
         EXPORT_THETA_STD || (info=merge(info,(method="disabled",)))
         any(m->m in ("pseudo_degree","pseudo_weight"),info.node_methods) && (n_pseudo_comps+=1)
         ref=ev_all[nodes_c[pin]]
-        push!(diagnostics,merge(info,(ref=ref,nodes=n_c,event_ids=ev_all[nodes_c],sigma_hat=sigma_hat,
-            sigma_std=sigmaForThetaStd(sigma_hat,STD_MIN_SIGMA,STD_APPLY_MIN_SIGMA))))
+        public_ids = ev_all[nodes_c]
+        if mixed
+            # A degree-only fallback can understate a lone weak pick by orders of
+            # magnitude. The diagonal precision supplies a conditional lower bound.
+            lowerBoundPickFallback!(std_c,info,a,b,w_eff,sigma_used,RIDGE_EPS)
+            real = public_ids .!= datum_id
+            public_ids = public_ids[real]
+            info = publicPickInfo(info,real)
+        end
+        push!(diagnostics,merge(info,(ref=ref,nodes=length(public_ids),event_ids=public_ids,
+            sigma_hat=sigma_hat,sigma_std=sigma_used)))
         theta_local[nodes_c] .= theta_c
         ref_local[nodes_c] .= Float64(ref)
         std_local[nodes_c] .= std_c
@@ -1182,6 +1261,15 @@ function processStationPhaseGroup(gi::Vector{Int}, gj::Vector{Int}, gd::Vector{F
     finite_sigmas = filter(isfinite, component_sigmas)
     sigma_hat_global = isempty(finite_sigmas) ? NaN : median(finite_sigmas)
     pseudo_info = (used_pseudo=n_pseudo_comps > 0, n_pseudo_comps=n_pseudo_comps, components=diagnostics)
+    if has_picks
+        # The datum is internal and last in sorted event order. Pass 2 has one
+        # decision for each input XC record, with no constructed pick-pair rows.
+        for arr in (ev_all,theta_local,ref_local,std_local,deg_local,nodew_local)
+            pop!(arr)
+        end
+        pseudo_info=merge(pseudo_info,(picks_kept=count(view(keep_mask,XC_COUNT+1:length(gd))),))
+        resize!(keep_mask,XC_COUNT);resize!(wrob_full,XC_COUNT)
+    end
     return ev_all, theta_local, ref_local, std_local, deg_local, nodew_local,
            keep_mask, wrob_full, sigma_hat_global, pseudo_info
 end
@@ -1207,7 +1295,7 @@ end
 
 function solvePinnedLS(n_c::Int, a::Vector{Int}, b::Vector{Int},
     dt_k::Vector{Float64}, w::Vector{Float64},
-    pin::Int, keep_idx::Vector{Int}, RIDGE_EPS::Float64)
+    pin::Int, keep_idx::Vector{Int}, RIDGE_EPS::Float64; datum_node=0)
 
     theta = zeros(Float64, n_c)
 
@@ -1239,7 +1327,7 @@ function solvePinnedLS(n_c::Int, a::Vector{Int}, b::Vector{Int},
         return theta
     end
 
-    Lred = L[keep_idx, keep_idx] + (RIDGE_EPS * speye(length(keep_idx)))
+    Lred = L[keep_idx, keep_idx] + ridgePenalty(keep_idx,RIDGE_EPS,datum_node)
 
     # Prefer Cholesky (SPD) if possible
     x = nothing

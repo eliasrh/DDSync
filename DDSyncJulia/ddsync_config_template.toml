@@ -19,6 +19,11 @@
 # metrics_file = "sync_metrics.txt"
 # out_dt_sync = "dt_sync.cc"
 
+# Optional direct station-phase arrivals and their measured one-pick errors.
+# See ../docs/direct-picks.md for the manifest and UTC convention.
+[picks]
+# manifest = "picks/groups.toml"
+
 [weights]
 # Base weight from dt.cc "cc" column
 # base_mode = "cc"      # "cc" | "cc2" | "ones"
